@@ -27,15 +27,32 @@ pub fn configure_boot(windows_volume: &str, esp_volume: &str) -> Result<()> {
         warn!("bcdboot is about to run against an image missing required boot assets; expect failure");
     }
 
+    // Prefer the applied image's OWN bcdboot.exe when available. WinPE's
+    // bcdboot is tied to the WinPE build and can't parse a newer BCD-Template
+    // hive format (Phase 23 verification showed this exact failure: template
+    // present at normal size, c000000f INVALID_IMAGE_FORMAT anyway).
+    // W:\Windows\System32\bcdboot.exe always knows how to parse its own
+    // templates. Fall back to PATH lookup if the applied binary isn't there
+    // (rare -- any applied Windows install ships it).
+    let applied_bcdboot = Path::new(windows_volume)
+        .join("Windows").join("System32").join("bcdboot.exe");
+    let (bcdboot_cmd, bcdboot_label) = if applied_bcdboot.exists() {
+        info!("Using applied image's bcdboot: {}", applied_bcdboot.display());
+        (applied_bcdboot.to_string_lossy().into_owned(), "applied-image bcdboot")
+    } else {
+        info!("Applied image has no bcdboot.exe; falling back to WinPE's");
+        ("bcdboot".to_string(), "WinPE bcdboot")
+    };
+
     // /v gets us the actual culprit path when bcdboot refuses, rather than
     // the one-line "BFSVC Error" that leaves you guessing.
-    let output = Command::new("bcdboot")
+    let output = Command::new(&bcdboot_cmd)
         .arg(windows_dir.to_str().unwrap_or("W:\\Windows"))
         .arg("/s").arg(esp_volume)
         .arg("/f").arg("UEFI")
         .arg("/v")
         .output()
-        .context("failed to execute bcdboot")?;
+        .with_context(|| format!("failed to execute {bcdboot_label}: {bcdboot_cmd}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
