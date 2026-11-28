@@ -1,0 +1,32 @@
+[package]
+name = "imaging-hyperv"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# wmi-rs wraps IWbemServices with Rust-friendly query + ExecMethod APIs.
+wmi = "0.15"
+
+# Raw COM for operations wmi-rs doesn't expose: IWbemClassObject.SpawnInstance,
+# Put, and GetObjectText -- needed to build the CIM-XML instance text that
+# Msvm_VirtualSystemManagementService.DefineSystem consumes for its string
+# parameters. Also our source of windows_core::BSTR / PCWSTR.
+# Must match the windows version wmi-rs 0.15 depends on (0.60). If they drift,
+# wmi-rs's IWbemClassObject is a different concrete type than ours and we
+# can't share values across the FFI boundary.
+windows = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_Wmi",
+] }
+
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

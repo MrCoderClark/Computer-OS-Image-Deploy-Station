@@ -6,6 +6,7 @@ members = [
     "crates/server",
     "crates/agent",
     "crates/admin",
+    "crates/hyperv",
 ]
 exclude = [
     "crates/admin/src-tauri",
