@@ -18,11 +18,15 @@ const WIM_COMPRESS_XPRESS: DWORD = 1;
 #[allow(dead_code)]
 const WIM_COMPRESS_LZX: DWORD = 2;
 
-// WIMGAPI message callback constants. Docs:
-//   WIM_MSG_PROGRESS (0x9470): wparam = percent 0-100,
-//                              lparam = pointer to DWORD estimated seconds
+// WIMGAPI message callback constants. Defined in wimgapi.h as WM_APP + 0x147x
+// where WM_APP = 0x8000, so:
+//   WIM_MSG_PROGRESS (0x9478): wparam = percent 0-100,
+//                              lparam = pointer to DWORD estimated ms remaining
+//   WIM_MSG_PROCESS  (0x9479): per-file, wparam = path, lparam = *BOOL skip
 //   WIM_MSG_SUCCESS  (0)     : returned from callback to continue
-const WIM_MSG_PROGRESS: DWORD = 0x9470;
+// Earlier draft of this file used 0x9470 which is nothing -- callback fired
+// fine, every message hit the fallthrough and got silently dropped.
+const WIM_MSG_PROGRESS: DWORD = 0x9478;
 const WIM_MSG_SUCCESS: DWORD = 0;
 const INVALID_CALLBACK_VALUE: DWORD = 0xFFFF_FFFF;
 
@@ -53,19 +57,33 @@ struct ProgressCtx {
     cb: Box<dyn FnMut(u8) + Send>,
 }
 
+/// Diagnostic: total messages the callback has received (ANY msg_id) and
+/// how many were WIM_MSG_PROGRESS specifically. Lets us tell from logs
+/// whether WIMGAPI is firing the callback at all, and whether the id we
+/// expect matches what it sends. Reset at the start of each apply.
+static CB_TOTAL_MSGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CB_PROGRESS_MSGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CB_LAST_MSG_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 unsafe extern "system" fn progress_callback(
     msg_id: DWORD,
     wparam: usize,
     _lparam: isize,
     user: *mut c_void,
 ) -> DWORD {
-    if msg_id == WIM_MSG_PROGRESS && !user.is_null() {
-        // SAFETY: caller keeps the ProgressCtx alive for the duration of
-        // the registered callback (Box pinned in the stack frame that
-        // performs the apply), and only this thread touches it.
-        let ctx = unsafe { &mut *(user as *mut ProgressCtx) };
-        let pct = (wparam as u64).min(100) as u8;
-        (ctx.cb)(pct);
+    use std::sync::atomic::Ordering;
+    CB_TOTAL_MSGS.fetch_add(1, Ordering::Relaxed);
+    CB_LAST_MSG_ID.store(msg_id, Ordering::Relaxed);
+    if msg_id == WIM_MSG_PROGRESS {
+        CB_PROGRESS_MSGS.fetch_add(1, Ordering::Relaxed);
+        if !user.is_null() {
+            // SAFETY: caller keeps the ProgressCtx alive for the duration of
+            // the registered callback (Box pinned in the stack frame that
+            // performs the apply), and only this thread touches it.
+            let ctx = unsafe { &mut *(user as *mut ProgressCtx) };
+            let pct = (wparam as u64).min(100) as u8;
+            (ctx.cb)(pct);
+        }
     }
     WIM_MSG_SUCCESS
 }
@@ -151,25 +169,41 @@ impl WimSession {
                 bail!("WIMSetTemporaryPath failed");
             }
 
-            let image_handle = load_image(wim_handle, image_index);
-            if image_handle.is_null() {
-                close_handle(wim_handle);
-                bail!("WIMLoadImage failed for index {image_index}");
-            }
+            // Reset the diagnostic counters so logs after this apply reflect
+            // only this apply's messages.
+            use std::sync::atomic::Ordering;
+            CB_TOTAL_MSGS.store(0, Ordering::Relaxed);
+            CB_PROGRESS_MSGS.store(0, Ordering::Relaxed);
+            CB_LAST_MSG_ID.store(0, Ordering::Relaxed);
 
-            // Register progress callback against the IMAGE handle so it only
-            // fires for this apply. Register/unregister as a pair; if either
-            // symbol is missing we just skip progress.
+            // Register the progress callback BEFORE loading the image. Pass
+            // NULL for hWim so the callback fires for every WIMGAPI
+            // operation in this process -- the per-handle variant was
+            // hit-or-miss across WinPE builds in testing, and we only ever
+            // have one apply running at a time.
             let cb_proc = progress_callback as WIMMessageCallbackFn as FARPROC;
             let mut registered = false;
+            if reg_cb.is_none() {
+                info!("wimgapi.dll does not export WIMRegisterMessageCallback; proceeding without progress");
+            }
             if let (Some(reg), Some(ctx)) = (&reg_cb, progress_ctx.as_mut()) {
                 let user_data = ctx as *mut ProgressCtx as *mut c_void;
-                let id = reg(image_handle, cb_proc, user_data);
+                let id = reg(std::ptr::null_mut(), cb_proc, user_data);
                 if id != INVALID_CALLBACK_VALUE {
                     registered = true;
+                    info!("WIMGAPI progress callback registered (id = {id})");
                 } else {
-                    info!("WIMRegisterMessageCallback failed; proceeding without progress");
+                    info!("WIMRegisterMessageCallback returned INVALID_CALLBACK_VALUE; proceeding without progress");
                 }
+            }
+
+            let image_handle = load_image(wim_handle, image_index);
+            if image_handle.is_null() {
+                if registered {
+                    if let Some(unreg) = &unreg_cb { let _ = unreg(wim_handle, cb_proc); }
+                }
+                close_handle(wim_handle);
+                bail!("WIMLoadImage failed for index {image_index}");
             }
 
             info!("Applying image to {}...", target_path.display());
@@ -177,9 +211,20 @@ impl WimSession {
 
             if registered {
                 if let Some(unreg) = &unreg_cb {
-                    let _ = unreg(image_handle, cb_proc);
+                    let _ = unreg(std::ptr::null_mut(), cb_proc);
                 }
             }
+
+            // Post-apply diagnostic: how many messages did the callback see,
+            // and what was the last msg_id? If total is 0 the callback never
+            // fired at all (symbol issue, bad proc pointer, or similar). If
+            // total > 0 but progress_msgs == 0 then messages are firing but
+            // not with WIM_MSG_PROGRESS -- LAST_MSG_ID tells us what we're
+            // getting instead.
+            let total = CB_TOTAL_MSGS.load(Ordering::Relaxed);
+            let progress = CB_PROGRESS_MSGS.load(Ordering::Relaxed);
+            let last_id = CB_LAST_MSG_ID.load(Ordering::Relaxed);
+            info!("WIMGAPI callback stats: total_msgs={total}, progress_msgs={progress}, last_msg_id=0x{last_id:x}");
 
             if result == 0 {
                 close_handle(image_handle);

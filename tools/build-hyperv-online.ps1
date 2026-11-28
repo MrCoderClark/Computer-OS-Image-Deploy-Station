@@ -61,12 +61,35 @@ function Ok($msg)   { Write-Host "    [ok] $msg" -ForegroundColor Green }
 # /cert is a public endpoint (no auth), returned as text/plain. We go via
 # localhost because this script runs on the server host; the baked config
 # will tell the agent to connect by $ServerHost instead.
+#
+# PS 7 has -SkipCertificateCheck on Invoke-RestMethod; Windows PowerShell 5.1
+# (the default on Windows) doesn't. Prefer the parameter when available, else
+# fall back to the .NET ServicePointManager callback which works in both.
 
 Step "Fetching server cert from https://localhost:$ServerPort/cert"
+$useSkipParam = (Get-Command Invoke-RestMethod).Parameters.ContainsKey('SkipCertificateCheck')
 try {
-    $pem = Invoke-RestMethod "https://localhost:$ServerPort/cert" -SkipCertificateCheck
+    if ($useSkipParam) {
+        $pem = Invoke-RestMethod "https://localhost:$ServerPort/cert" -SkipCertificateCheck
+    } else {
+        # Windows PowerShell 5.1 negotiates SSL3/TLS1.0 by default; rustls on the
+        # server side only speaks TLS 1.2+ and drops the connection, surfacing
+        # here as "The underlying connection was closed: An unexpected error
+        # occurred on a send." Force TLS 1.2 on the ServicePointManager so this
+        # script works in both PS 5.1 and PS 7.
+        $prevProtocol = [System.Net.ServicePointManager]::SecurityProtocol
+        $prevCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+        try {
+            $pem = Invoke-RestMethod "https://localhost:$ServerPort/cert"
+        } finally {
+            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCallback
+            [System.Net.ServicePointManager]::SecurityProtocol = $prevProtocol
+        }
+    }
 } catch {
-    throw "Failed to fetch /cert -- is DeployStationServer running on port $ServerPort? ($($_.Exception.Message))"
+    throw "Failed to fetch /cert from https://localhost:${ServerPort}/cert -- is DeployStationServer running on port ${ServerPort}? ($($_.Exception.Message))"
 }
 if (-not $pem -or $pem -notlike '*BEGIN CERTIFICATE*') {
     throw "Server returned no PEM at /cert (got: $($pem.Substring(0,[Math]::Min(80,$pem.Length))))"
