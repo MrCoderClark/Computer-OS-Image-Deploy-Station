@@ -48,21 +48,27 @@ pub fn show(ctx: &egui::Context, app: &mut AgentApp) {
                     let retry = theme::primary_button("Retry");
                     if ui.add(retry).clicked() {
                         app.error_message = None;
+                        app.log_expanded = false;
                         app.screen = Screen::Main;
                     }
 
                     ui.add_space(12.0);
 
-                    let log_btn = theme::secondary_button("View Log");
+                    // Toggle the inline log view in place instead of
+                    // navigating off the error screen -- there's no
+                    // "back" from the Progress screen, so sending the
+                    // user there trapped them.
+                    let log_label = if app.log_expanded { "Hide Full Log" } else { "View Log" };
+                    let log_btn = theme::secondary_button(log_label);
                     if ui.add(log_btn).clicked() {
-                        app.log_expanded = true;
-                        app.screen = Screen::Progress;
+                        app.log_expanded = !app.log_expanded;
                     }
                 });
 
                 if !app.log_lines.is_empty() {
                     ui.add_space(24.0);
-                    ui.label(theme::label("LAST LOG ENTRIES"));
+                    let heading = if app.log_expanded { "FULL LOG" } else { "LAST LOG ENTRIES" };
+                    ui.label(theme::label(heading));
                     ui.add_space(4.0);
 
                     egui::Frame::NONE
@@ -71,9 +77,20 @@ pub fn show(ctx: &egui::Context, app: &mut AgentApp) {
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width().min(500.0));
-                            let start = app.log_lines.len().saturating_sub(5);
-                            for line in &app.log_lines[start..] {
-                                ui.label(theme::mono(line));
+                            if app.log_expanded {
+                                ui.set_max_height(260.0);
+                                egui::ScrollArea::vertical()
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        for line in &app.log_lines {
+                                            ui.label(theme::mono(line));
+                                        }
+                                    });
+                            } else {
+                                let start = app.log_lines.len().saturating_sub(5);
+                                for line in &app.log_lines[start..] {
+                                    ui.label(theme::mono(line));
+                                }
                             }
                         });
                 }

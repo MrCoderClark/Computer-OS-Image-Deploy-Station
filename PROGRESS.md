@@ -266,6 +266,39 @@ back to the dev walk-up.
 
 ---
 
+### Phase 24: bcdboot version fix + WIMGAPI apply progress + error-screen back
+**Branch:** `phase/24-bcdboot-fallback-ux`
+**Status:** In progress
+
+Three fixes bundled from Phase 23 verification learnings:
+
+- [x] Engine (bcd.rs): prefer `W:\Windows\System32\bcdboot.exe` (the
+      applied image's own bcdboot) over WinPE's. WinPE's bcdboot can't
+      parse a newer BCD-Template hive format, which is what Phase 23's
+      probe pinned down as the real cause of the `c000000f` failure
+      (both boot files were present at normal sizes; it was a version
+      mismatch, not a missing file). Falls back to PATH-based bcdboot
+      only if the applied binary isn't there.
+- [x] Engine (wimgapi.rs + pipeline.rs): WIMGAPI apply now registers a
+      `WIM_MSG_PROGRESS` callback and routes percent updates through
+      the existing PipelineProgress channel, mapped to the 25-85%
+      slice reserved for apply. Throttled on whole-percent change so
+      WIMGAPI's frequent repeat messages don't flood the UI mpsc.
+      Progress bar now ticks during apply instead of sitting at 25%
+      for 8+ minutes with no feedback.
+- [x] Agent UI (error_screen.rs): "View Log" toggles an inline
+      expanded log on the error screen instead of navigating to the
+      Progress screen (which had no way back). Button label flips
+      between "View Log" and "Hide Full Log". Retry also clears
+      `log_expanded` so a next failure starts collapsed.
+- [ ] Verify in Hyper-V: redeploy the same captured Win10 Pro WIM --
+      expect bcdboot now succeeds (applied image's own binary knows
+      its own template format) and VM boots into Windows OOBE; during
+      apply, the progress bar should climb smoothly from 25% to 85%
+      with "Applying WIM image (NN%)" messages.
+
+---
+
 ### Phase 23: Diagnose bcdboot failures on captured WIMs
 **Branch:** `phase/23-bcdboot-diagnostics`
 **Status:** Complete

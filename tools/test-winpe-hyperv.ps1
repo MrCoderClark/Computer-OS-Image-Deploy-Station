@@ -217,6 +217,19 @@ Set-VMMemory -VMName $VmName -StartupBytes $MemoryBytes
 Set-VMFirmware -VMName $VmName -EnableSecureBoot Off
 Set-VMFirmware -VMName $VmName -FirstBootDevice $dvd
 
+# Automatic Checkpoints (default-on in Hyper-V on client Windows) snapshot the
+# VM at each power-on, forcing every subsequent write through a copy-on-write
+# differencing AVHDX layered on the parent VHDX. For a WIM apply this is
+# catastrophic -- observed 70 min on a 4.5 GB WIM where 10-12 was expected.
+# Disable here so a benchmark run reflects real disk speed.
+Set-VM -Name $VmName -AutomaticCheckpointsEnabled $false
+
+# Also drop any existing checkpoint chain the VM may have accumulated. Merges
+# happen async in the background; the next Start-VM may be delayed slightly
+# the first time if a merge is still running, but every run after that is clean.
+Get-VMSnapshot -VMName $VmName -ErrorAction SilentlyContinue |
+    Remove-VMSnapshot -IncludeAllChildSnapshots -ErrorAction SilentlyContinue
+
 # Attach a network adapter so the agent can reach the host's imaging-server.
 # "Default Switch" is Hyper-V's built-in NAT switch; it exists on every Win10+
 # host. Only touched if $SwitchName is set.

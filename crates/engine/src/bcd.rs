@@ -27,15 +27,41 @@ pub fn configure_boot(windows_volume: &str, esp_volume: &str) -> Result<()> {
         warn!("bcdboot is about to run against an image missing required boot assets; expect failure");
     }
 
+    // Prefer the applied image's OWN bcdboot.exe when available. WinPE's
+    // bcdboot is tied to the WinPE build and can't parse a newer BCD-Template
+    // hive format (Phase 23 verification showed this exact failure: template
+    // present at normal size, c000000f INVALID_IMAGE_FORMAT anyway).
+    // W:\Windows\System32\bcdboot.exe always knows how to parse its own
+    // templates. Fall back to PATH lookup if the applied binary isn't there
+    // (rare -- any applied Windows install ships it).
+    //
+    // Build the path with format! not Path::join: Windows's drive-spec join
+    // produces "W:Windows\..." (no separator), which .exists() quietly
+    // reports false on, silently falling back to WinPE's bcdboot -- same
+    // quirk that bit the download cache path earlier.
+    let applied_bcdboot_s = format!(r"{}\Windows\System32\bcdboot.exe", windows_volume);
+    let applied_bcdboot = Path::new(&applied_bcdboot_s);
+    let (bcdboot_cmd, bcdboot_label) = if applied_bcdboot.exists() {
+        info!("Using applied image's bcdboot: {}", applied_bcdboot.display());
+        (applied_bcdboot_s.clone(), "applied-image bcdboot")
+    } else {
+        info!("Applied image has no bcdboot at {}; falling back to WinPE's", applied_bcdboot.display());
+        ("bcdboot".to_string(), "WinPE bcdboot")
+    };
+
+    // Also build the Windows dir arg with format! to dodge the same quirk
+    // (Path::new("W:").join("Windows") -> "W:Windows", no separator).
+    let windows_arg = format!(r"{}\Windows", windows_volume);
+
     // /v gets us the actual culprit path when bcdboot refuses, rather than
     // the one-line "BFSVC Error" that leaves you guessing.
-    let output = Command::new("bcdboot")
-        .arg(windows_dir.to_str().unwrap_or("W:\\Windows"))
+    let output = Command::new(&bcdboot_cmd)
+        .arg(&windows_arg)
         .arg("/s").arg(esp_volume)
         .arg("/f").arg("UEFI")
         .arg("/v")
         .output()
-        .context("failed to execute bcdboot")?;
+        .with_context(|| format!("failed to execute {bcdboot_label}: {bcdboot_cmd}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -49,11 +75,13 @@ pub fn configure_boot(windows_volume: &str, esp_volume: &str) -> Result<()> {
             .unwrap_or_else(|| "terminated by signal".into());
 
         // The error message surfaces to the agent's UI via {e:#}. Make it
-        // tell the operator WHY bcdboot refused, not just that it did.
+        // tell the operator WHY bcdboot refused, not just that it did. Also
+        // include WHICH bcdboot we called so a silent fallback can't hide.
         let combined = if stderr.is_empty() { stdout.clone() } else { stderr.clone() };
         let diag = probe.failure_hint();
         bail!(
-            "bcdboot failed ({exit})\n\
+            "{bcdboot_label} failed ({exit})\n\
+             command: {bcdboot_cmd} {windows_arg} /s {esp_volume} /f UEFI /v\n\
              bcdboot said: {combined}\n\
              boot assets on {}:\n{}{}",
             windows_dir.display(),

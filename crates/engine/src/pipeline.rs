@@ -90,9 +90,31 @@ pub async fn apply_and_configure(
     let wim_path = request.wim_path.clone();
     let image_index = request.image_index;
     let windows_vol = partition.windows_volume.clone();
+    // Hand the WIMGAPI callback a closure that blocking_sends PipelineProgress
+    // updates mapping the apply's 0-100 to the 25-85 slice reserved for this
+    // phase. Throttle on percent change -- WIMGAPI emits many identical-pct
+    // messages which would otherwise flood the UI channel.
+    let apply_tx = progress_tx.clone();
+    let apply_job_id = job_id;
+    let last_pct = std::sync::Arc::new(std::sync::atomic::AtomicI8::new(-1));
+    let last_pct_cb = last_pct.clone();
+    let progress_cb = Box::new(move |pct: u8| {
+        let prev = last_pct_cb.load(std::sync::atomic::Ordering::Relaxed);
+        if pct as i8 == prev { return; }
+        last_pct_cb.store(pct as i8, std::sync::atomic::Ordering::Relaxed);
+        let overall = 25u8.saturating_add((pct as u16 * 60 / 100) as u8);
+        let msg = format!("Applying WIM image ({pct}%)");
+        let _ = apply_tx.blocking_send(PipelineProgress {
+            job_id: apply_job_id,
+            status: DeployStatus::Applying,
+            progress_pct: overall,
+            message: msg,
+        });
+    }) as Box<dyn FnMut(u8) + Send>;
+
     tokio::task::spawn_blocking(move || {
         let session = WimSession::load()?;
-        session.apply_image(&wim_path, image_index, Path::new(&windows_vol))
+        session.apply_image(&wim_path, image_index, Path::new(&windows_vol), Some(progress_cb))
     })
     .await
     .context("WIM apply task panicked")??;
