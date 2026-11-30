@@ -26,6 +26,8 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
+# Needed to mint a fresh VirtualSystemIdentifiers GUID per SCSI controller --
+# Hyper-V's own cmdlet does the same and rejects adds without one.
 uuid = { workspace = true }
 
 [dev-dependencies]

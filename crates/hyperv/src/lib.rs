@@ -10,9 +10,15 @@
 #![cfg(target_os = "windows")]
 
 mod conn;
+mod dvd;
+mod firmware;
 mod job;
+mod nic;
+mod resources;
 mod switch;
 mod types;
+mod vhd;
+mod vhd_attach;
 mod vm;
 mod vm_create;
 mod wmi_raw;
@@ -20,4 +26,5 @@ mod wmi_raw;
 pub use conn::HyperV;
 pub use switch::SwitchInfo;
 pub use types::{Error, Result, VmSpec, VmState};
+pub use vhd::VhdType;
 pub use vm::VmInfo;
