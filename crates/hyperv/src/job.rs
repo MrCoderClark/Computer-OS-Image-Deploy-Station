@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tracing::{debug, warn};
-use wmi::WMIConnection;
+use wmi::{Variant, WMIConnection};
 
 use crate::types::{Error, Result};
 
@@ -54,6 +54,69 @@ fn instance_id_from_path(path: &str) -> Option<String> {
     let start = path.find(marker)? + marker.len();
     let end = path[start..].find('"')? + start;
     Some(path[start..end].to_string())
+}
+
+/// Invoke Msvm_ConcreteJob.GetErrorEx on a failed job. Returns a flattened
+/// string of every Msvm_Error's Message property, newline-separated. This is
+/// the *actual* error reason -- the job's ErrorDescription is Hyper-V's
+/// canned "'VM-NAME' failed to add resources" for every resource-related
+/// failure, which tells us nothing.
+///
+/// Signature: uint32 GetErrorEx([out] string Errors[]).
+/// Each string in Errors is a CIM-XML embedded instance of Msvm_Error with
+/// properties including Message, OwningEntity, PerceivedSeverity, etc.
+fn fetch_job_error_ex(wmi: &WMIConnection, job_ref_path: &str) -> Result<String> {
+    // Marker struct name MUST equal the WMI class (wmi-rs builds the
+    // method-class string from it via struct_name_and_fields).
+    #[derive(Deserialize)]
+    #[allow(non_camel_case_types, non_snake_case, dead_code)]
+    struct Msvm_ConcreteJob {
+        __Path: Option<String>,
+    }
+
+    let out: GetErrorExOut = wmi
+        .exec_instance_method::<Msvm_ConcreteJob, _, _>(
+            "GetErrorEx",
+            job_ref_path,
+            (),
+        )
+        .map_err(Error::Wmi)?;
+
+    // Pull Errors (array of CIM-XML strings). Extract just the <PROPERTY NAME="Message">
+    // value from each -- we don't need to parse the whole thing.
+    let errors_var = match out.errors {
+        Some(arr) => arr,
+        None => return Ok(String::new()),
+    };
+
+    let mut lines = Vec::new();
+    for v in errors_var {
+        if let Variant::String(cim_xml) = v {
+            // Dumb substring parse -- no need to pull in an XML lib for one field.
+            // Look for `<PROPERTY NAME="Message" TYPE="string"><VALUE>...</VALUE></PROPERTY>`.
+            let marker = r#"<PROPERTY NAME="Message""#;
+            if let Some(pos) = cim_xml.find(marker) {
+                if let Some(vstart) = cim_xml[pos..].find("<VALUE>") {
+                    let vabs = pos + vstart + "<VALUE>".len();
+                    if let Some(vend) = cim_xml[vabs..].find("</VALUE>") {
+                        let msg = &cim_xml[vabs..vabs + vend];
+                        lines.push(msg.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">"));
+                    }
+                }
+            } else {
+                // No Message tag -- dump the raw XML snippet so we can see what we got.
+                lines.push(cim_xml);
+            }
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+#[derive(Deserialize, Debug)]
+#[allow(non_snake_case)]
+struct GetErrorExOut {
+    #[serde(rename = "Errors")]
+    errors: Option<Vec<Variant>>,
 }
 
 /// Poll a job to terminal state, returning Ok(()) on Completed, Err on any
@@ -106,9 +169,22 @@ pub(crate) fn wait_for_job(
                     .clone()
                     .unwrap_or_else(|| format!("job state {state}"));
                 let code = job.error_code.unwrap_or(0);
+                // The job's ErrorDescription is Hyper-V's useless generic
+                // ("failed to add resources"). The detail lives in Msvm_Error
+                // objects reachable via GetErrorEx() -- grab those and surface
+                // them, because that's the actual "why".
+                let detail = fetch_job_error_ex(wmi, job_ref_path).unwrap_or_default();
                 warn!("{op_label} job {id} failed: code={code} state={state} msg={msg}");
+                if !detail.is_empty() {
+                    warn!("{op_label} job {id} GetErrorEx details:\n{detail}");
+                }
+                let combined = if detail.is_empty() {
+                    msg
+                } else {
+                    format!("{msg} | {detail}")
+                };
                 return Err(Error::Other(format!(
-                    "{op_label} failed (job state {state}, code {code}): {msg}"
+                    "{op_label} failed (job state {state}, code {code}): {combined}"
                 )));
             }
             _ => { /* transitional -- keep polling */ }

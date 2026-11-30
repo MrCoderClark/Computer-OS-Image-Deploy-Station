@@ -68,10 +68,10 @@ impl HyperV {
         let vssd_text = build_cim_xml_instance(
             "Msvm_VirtualSystemSettingData",
             &[
-                ("ElementName", &spec.name),
-                ("VirtualSystemSubType", SUBTYPE_GEN2),
-                ("ConfigurationDataRoot", &storage_dir_str),
-                ("SnapshotDataRoot", &storage_dir_str),
+                ("ElementName", "string", &spec.name),
+                ("VirtualSystemSubType", "string", SUBTYPE_GEN2),
+                ("ConfigurationDataRoot", "string", &storage_dir_str),
+                ("SnapshotDataRoot", "string", &storage_dir_str),
             ],
         );
         debug!("create_vm: SystemSettings CIM-XML:\n{vssd_text}");
